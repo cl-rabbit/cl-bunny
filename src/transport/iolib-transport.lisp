@@ -72,6 +72,14 @@
                                        (transport.remove-writer connection)))
                               (funcall (slot-value connection 'writer)))))))
 
+(defparameter *tls-pending-drain* t)
+(defparameter *tls-pending-trace* nil)
+(defvar *tls-trace-lock* (bt:make-lock "tls trace"))
+(defun transport.tls-pending (c) (if (typep (connection-socket c) 'iolib.sockets::ssl-socket) (let ((ssl (iolib.sockets::ssl-socket-ssl (connection-socket c)))) (if (and ssl (not (cffi:null-pointer-p ssl))) (let ((f (find-symbol "SSL-PENDING" :cl+ssl))) (if (and f (fboundp f)) (funcall f ssl) (cffi:foreign-funcall "SSL_pending" :pointer ssl :int))) 0)) 0))
+(defun transport.tls-log (c event) (when (and *tls-pending-trace* (typep (connection-socket c) 'iolib.sockets::ssl-socket)) (bt:with-lock-held (*tls-trace-lock*) (format *error-output* "~&[CL-BUNNY TLS] mono_ms=~D fd=~D event=~A pending=~D drain=~A~%" (floor (* 1000 (get-internal-real-time)) internal-time-units-per-second) (iolib:socket-os-fd (connection-socket c)) event (transport.tls-pending c) *tls-pending-drain*) (finish-output *error-output*))))
+(defun transport.invoke-reader (c) (if-let ((w (slot-value c 'want-read))) (progn (setf (slot-value c 'want-read) nil) (funcall w)) (when-let ((r (slot-value c 'reader))) (funcall r))))
+(defun transport.read-ready (c) (transport.tls-log c "FD_READ_BEGIN") (transport.invoke-reader c) (transport.tls-log c "READ_DONE") (when *tls-pending-drain* (loop while (and (slot-value c 'reader) (not (slot-value c 'want-read)) (not (slot-value c 'want-write)) (plusp (transport.tls-pending c))) do (let ((before (transport.tls-pending c))) (transport.invoke-reader c) (transport.tls-log c "DRAIN") (when (>= (transport.tls-pending c) before) (return))))) (transport.tls-log c "FD_READ_END"))
+
 (defmethod transport.set-reader ((connection iolib-transport) reader)
   (if (slot-value connection 'reader)
       (error "Transport reader already set"))
@@ -81,10 +89,7 @@
                         :read
                         (lambda (fd e ex)
                           (declare (ignore fd e ex))
-                          (if-let ((want-read (slot-value connection 'want-read)))
-                            (progn (setf (slot-value connection 'want-read) nil)
-                                   (funcall want-read))
-                            (funcall (slot-value connection 'reader))))))
+                          (transport.read-ready connection))))
 
 (defmethod transport.remove-writer ((connection iolib-transport))
   (iolib:remove-fd-handlers (connection-event-base connection)
