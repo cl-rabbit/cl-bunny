@@ -72,6 +72,38 @@
                                        (transport.remove-writer connection)))
                               (funcall (slot-value connection 'writer)))))))
 
+;; OpenSSL may buffer application data after the socket is no longer readable.
+;; Drain available plaintext without waiting for another socket event.
+(defmethod transport.tls-pending ((connection iolib-transport))
+  (if (typep (connection-socket connection) 'iolib.sockets::ssl-socket)
+      (let ((ssl (iolib.sockets::ssl-socket-ssl (connection-socket connection))))
+        (if (and ssl (not (cffi:null-pointer-p ssl)))
+            (let ((binding (find-symbol "SSL-PENDING" :cl+ssl)))
+              (if (and binding (fboundp binding))
+                  (funcall binding ssl)
+                  (cffi:foreign-funcall "SSL_pending" :pointer ssl :int)))
+            0))
+      0))
+
+(defun transport.invoke-reader (connection)
+  (if-let ((want-read (slot-value connection 'want-read)))
+    (progn
+      (setf (slot-value connection 'want-read) nil)
+      (funcall want-read))
+    (when-let ((reader (slot-value connection 'reader)))
+      (funcall reader))))
+
+(defun transport.read-ready (connection)
+  (transport.invoke-reader connection)
+  (loop while (and (slot-value connection 'reader)
+                   (not (slot-value connection 'want-read))
+                   (not (slot-value connection 'want-write))
+                   (plusp (transport.tls-pending connection)))
+        do (let ((before (transport.tls-pending connection)))
+             (transport.invoke-reader connection)
+             (when (>= (transport.tls-pending connection) before)
+               (return)))))
+
 (defmethod transport.set-reader ((connection iolib-transport) reader)
   (if (slot-value connection 'reader)
       (error "Transport reader already set"))
@@ -81,10 +113,7 @@
                         :read
                         (lambda (fd e ex)
                           (declare (ignore fd e ex))
-                          (if-let ((want-read (slot-value connection 'want-read)))
-                            (progn (setf (slot-value connection 'want-read) nil)
-                                   (funcall want-read))
-                            (funcall (slot-value connection 'reader))))))
+                          (transport.read-ready connection))))
 
 (defmethod transport.remove-writer ((connection iolib-transport))
   (iolib:remove-fd-handlers (connection-event-base connection)

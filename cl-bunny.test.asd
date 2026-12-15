@@ -32,6 +32,7 @@
                   (;;(:test-file "channel-send")
                    (:test-file "channel-id-allocator")
                    (:test-file "connection-spec")
+                   (:test-file "tls-pending")
                    (:test-file "connection-pool")))
                  (:module "integration"
                   :serial t
